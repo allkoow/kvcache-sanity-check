@@ -6,10 +6,14 @@ import time
 import pytest
 
 from kvcache_sanity import engine
+from kvcache_sanity.cases import messages_sha256
 from kvcache_sanity.engine import Checkpoint, parse_plan, run_phases
-from kvcache_sanity.phases import Phase, PhaseContext, RunState
+from kvcache_sanity.models import Case, ReferenceSet
+from kvcache_sanity.phases import Phase, PhaseContext, ReferencePhase, ReplayPhase, RunState
 from kvcache_sanity.state import StateDir
-from tests.conftest import FakeClient
+from tests.conftest import FakeClient, make_response
+
+MESSAGES = [{"role": "system", "content": "sys"}, {"role": "user", "content": "q"}]
 
 
 class _Recorder(Phase):
@@ -46,21 +50,64 @@ def _steps(ran: list[str]) -> list:
     ]
 
 
-def test_plan_names_replays_and_checkpoints_in_order():
-    context = PhaseContext(
-        target_client=FakeClient(lambda kwargs: None),
+def _context(client: FakeClient) -> PhaseContext:
+    return PhaseContext(
+        target_client=client,
         model="model",
         max_tokens=64,
         temperature=0.1,
         reference_retries=0,
     )
 
-    steps = parse_plan("replay, wait ,replay", context, iterations=2)
 
-    assert [step.name for step in steps] == ["replay-1", "wait-1", "replay-2"]
+def _case(case_id: str) -> Case:
+    return Case(
+        case_id=case_id,
+        scenario_id=case_id,
+        question="q",
+        messages=MESSAGES,
+        messages_sha256=messages_sha256(MESSAGES),
+    )
 
+
+def test_plan_starts_with_a_reference_only_when_it_has_none():
+    context = _context(FakeClient(lambda kwargs: None))
+
+    implicit = parse_plan("replay, wait ,replay", context, 2, ["control"])
+    explicit = parse_plan("wait,reference:control@W1,wait,replay:control@W4", context, 2, ["control"])
+
+    reference, replay = explicit[1], explicit[3]
+
+    assert [step.name for step in implicit] == ["reference", "replay-1", "wait-1", "replay-2"]
+    assert (implicit[0].case_id, implicit[0].worker_alias) == (None, None)
+    assert [step.name for step in explicit] == ["wait-1", "reference-1", "wait-2", "replay-1"]
+    assert isinstance(reference, ReferencePhase)
+    assert (reference.case_id, reference.worker_alias) == ("control", "W1")
+    assert isinstance(replay, ReplayPhase)
+    assert (replay.case_id, replay.worker_alias, replay.iterations) == ("control", "W4", 2)
+
+
+@pytest.mark.parametrize("plan", ["replay,sleep", "replay:missing", "reference:control"])
+def test_invalid_plan_is_rejected(plan):
     with pytest.raises(ValueError):
-        parse_plan("replay,sleep", context, iterations=2)
+        parse_plan(plan, _context(FakeClient(lambda kwargs: None)), 2, ["control"])
+
+
+def test_reference_step_mid_plan_feeds_the_replay_of_its_case(tmp_path):
+    client = FakeClient(lambda kwargs: make_response("answer"))
+    state = RunState(cases=[_case("control"), _case("new")])
+    state_dir = StateDir(tmp_path)
+    plan = "reference:control,replay:control,reference:new,replay:new"
+
+    run_phases(parse_plan(plan, _context(client), 1, ["control", "new"]), state, state_dir)
+
+    references = state.reference_records()
+    saved = ReferenceSet.model_validate_json(state_dir.reference_set_path.read_text())
+
+    assert len(client.calls) == 4
+    assert references["new"].prefix != references["control"].prefix
+    assert [attempt.prefix for attempt in state.replays["replay-2"].attempts] == [references["new"].prefix]
+    assert [record.case.case_id for record in saved.records] == ["control", "new"]
 
 
 @pytest.mark.parametrize(

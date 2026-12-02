@@ -46,7 +46,7 @@ from kvcache_sanity.scenarios import find_named_scenarios, load_scenarios
 from kvcache_sanity import report
 from kvcache_sanity.cases import build_cases
 from kvcache_sanity.engine import DEFAULT_CHECKPOINT_TIMEOUT, Checkpoint, parse_plan, run_phases
-from kvcache_sanity.phases import EvaluatePhase, PhaseContext, ReferencePhase, RunState
+from kvcache_sanity.phases import EvaluatePhase, PhaseContext, ReferencePhase, ReplayPhase, RunState
 from kvcache_sanity.state import StateDir
 
 console = Console()
@@ -350,18 +350,24 @@ def _run_sequential_pairs(context: RunContext, scenario: Scenario, temperature: 
     type=click.Path(file_okay=False),
     metavar="DIR",
     help="Save the reference set and every replay (JSON) to DIR after each phase. "
-         "Checkpoint control files live in DIR/control.",
+         "Checkpoint control files and the worker routing file live in DIR/control.",
 )
 @click.option(
     "--plan",
     default="replay",
     show_default=True,
-    help="Steps between the reference and evaluate phases, comma-separated: 'replay' sends every case "
-         "--iterations times under its reference prefix, 'wait' pauses at a checkpoint. Replays are named "
-         "replay-1, replay-2, ... and checkpoints wait-1, wait-2, ... At a checkpoint the run writes "
-         "DIR/control/wait-N.waiting and goes on once wait-N.continue appears; wait-N.abort or the timeout "
-         "skips the remaining replays, evaluates what came in and fails the run. "
-         "Example: 'replay,wait,replay'.",
+    help="Steps before the evaluate phase, comma-separated. 'reference[:CASE][@ALIAS]' generates the reference "
+         "of CASE (default: every case) under a fresh cache-busting prefix; references accumulate, a later one "
+         "replaces the earlier one of its case. 'replay[:CASE][@ALIAS]' sends CASE (default: every case) "
+         "--iterations times under its latest reference prefix. 'wait' pauses at a checkpoint. A plan without "
+         "a reference step starts with one for every case. Steps are named reference-N, replay-N and wait-N in "
+         "plan order. At a checkpoint the run writes DIR/control/wait-N.waiting and goes on once wait-N.continue "
+         "appears; wait-N.abort or the timeout skips the remaining steps, evaluates what came in and fails the "
+         "run. @ALIAS pins every request of the step to a Dynamo worker: its backend_instance_id is read from "
+         "DIR/control/routing.json, a JSON object like {\"W1\": 7587889..., \"W4\": ...}, when the step starts. "
+         "A missing alias fails the step's cases without sending them; a response not served by the pinned "
+         "worker is ERROR. Example: 'wait,reference:control@W1,wait,replay:control@W4,wait,reference:new@W1,"
+         "wait,replay:new@W4,wait,replay:control@W4,wait'.",
 )
 @click.option(
     "--checkpoint-timeout",
@@ -447,29 +453,37 @@ def cli(
         accuracy_csv=Path(accuracy_csv) if accuracy_csv else None,
     )
 
+    run_state_dir = StateDir(Path(state_dir)) if state_dir else None
     phase_context = PhaseContext(
         target_client=target_client,
         model=model,
         max_tokens=max_tokens,
         temperature=temperature,
         reference_retries=reference_retries,
+        routing_path=run_state_dir.routing_path if run_state_dir else None,
     )
+    cases = build_cases(scenarios, documents)
 
     try:
-        plan_steps = parse_plan(plan, phase_context, iterations)
+        plan_steps = parse_plan(plan, phase_context, iterations, [case.case_id for case in cases])
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--plan")
 
     if not state_dir and any(isinstance(step, Checkpoint) for step in plan_steps):
         raise click.UsageError("a plan with wait steps needs --state-dir: checkpoint control files live there.")
 
+    pinned = [step for step in plan_steps if isinstance(step, (ReferencePhase, ReplayPhase)) and step.worker_alias]
+    if not state_dir and pinned:
+        raise click.UsageError(
+            "a plan with @<alias> steps needs --state-dir: the routing file is DIR/control/routing.json."
+        )
+
     # FIXME: the phases write no --log-file traces yet; only sequential_pairs scenarios are logged.
     steps = [
-        ReferencePhase(phase_context),
         *plan_steps,
         EvaluatePhase(judge, on_result=context.record, verbose=verbose),
     ]
-    state = RunState(cases=build_cases(scenarios, documents))
+    state = RunState(cases=cases)
     pair_scenarios = [scenario for scenario in scenarios if scenario.mode == "sequential_pairs"]
 
     # CloudAI and Slurm stop a job with SIGTERM; handled like Ctrl+C so finished results are kept.
@@ -481,7 +495,7 @@ def cli(
             interrupted = run_phases(
                 steps,
                 state,
-                StateDir(Path(state_dir)) if state_dir else None,
+                run_state_dir,
                 checkpoint_timeout,
             )
 

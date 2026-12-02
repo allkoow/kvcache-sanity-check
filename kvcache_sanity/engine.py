@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass
 
 from rich.console import Console
 from rich.markup import escape
 
-from kvcache_sanity.phases import Phase, PhaseContext, ReplayPhase, RunState
+from kvcache_sanity.phases import Phase, PhaseContext, ReferencePhase, ReplayPhase, RunState
 from kvcache_sanity.runner import utc_now
 from kvcache_sanity.state import StateDir, write_atomic
 
@@ -15,6 +16,9 @@ console = Console()
 
 DEFAULT_CHECKPOINT_TIMEOUT = 300.0
 POLL_INTERVAL = 1.0
+
+_PHASE_STEP = re.compile(r"(?P<kind>reference|replay)(?::(?P<case_id>[^@]+))?(?:@(?P<alias>[A-Za-z0-9_.-]+))?")
+_STEP_FORMS = "wait, reference[:<case_id>][@<alias>] or replay[:<case_id>][@<alias>]"
 
 
 @dataclass(frozen=True)
@@ -31,30 +35,51 @@ class Checkpoint:
 Step = Phase | Checkpoint
 
 
-def parse_plan(plan: str, context: PhaseContext, iterations: int) -> list[Step]:
-    """Steps between the reference and evaluate phases, e.g. "replay,wait,replay".
+def parse_plan(plan: str, context: PhaseContext, iterations: int, case_ids: list[str]) -> list[Step]:
+    """Steps before the evaluate phase, e.g. "wait,reference:control@W1,wait,replay:control@W4".
 
-    Replays are named replay-1, replay-2, ... and checkpoints wait-1, wait-2, ... in plan order.
+    reference generates references, replay sends cases under them, wait pauses at a checkpoint. Without
+    :<case_id> a step covers every case; with @<alias> its requests are pinned to the worker the routing file
+    maps the alias to. A plan without a reference step starts with an implicit one, named "reference", for
+    every case. Steps are named reference-N, replay-N and wait-N in plan order.
+
+    Raises:
+        ValueError: an unknown step or case id, or a plan without a replay.
     """
 
     steps: list[Step] = []
-    replays = 0
-    waits = 0
+    counts = {"reference": 0, "replay": 0, "wait": 0}
 
     for item in plan.split(","):
-        kind = item.strip()
+        text = item.strip()
 
-        if kind == "replay":
-            replays += 1
-            steps.append(ReplayPhase(context, f"replay-{replays}", iterations))
-        elif kind == "wait":
-            waits += 1
-            steps.append(Checkpoint(f"wait-{waits}"))
+        if text == "wait":
+            counts["wait"] += 1
+            steps.append(Checkpoint(f"wait-{counts['wait']}"))
+            continue
+
+        match = _PHASE_STEP.fullmatch(text)
+        if not match:
+            raise ValueError(f"unknown plan step {text!r}: use {_STEP_FORMS}")
+
+        kind, case_id, alias = match["kind"], match["case_id"], match["alias"]
+
+        if case_id is not None and case_id not in case_ids:
+            raise ValueError(f"plan step {text!r}: unknown case {case_id!r}, known: {', '.join(case_ids)}")
+
+        counts[kind] += 1
+        name = f"{kind}-{counts[kind]}"
+
+        if kind == "reference":
+            steps.append(ReferencePhase(context, name, case_id, alias))
         else:
-            raise ValueError(f"unknown plan step {kind!r}: use replay or wait")
+            steps.append(ReplayPhase(context, name, iterations, case_id, alias))
 
-    if not replays:
+    if not counts["replay"]:
         raise ValueError("the plan needs at least one replay")
+
+    if not counts["reference"]:
+        steps.insert(0, ReferencePhase(context))
 
     return steps
 
