@@ -150,31 +150,57 @@ def _send(context: PhaseContext, case: Case, prefix: str, label: str, route: Rou
 
 
 class ReferencePhase(Phase):
-    """Generate the reference of every case under a fresh cache-busting prefix (a full prefill).
+    """Generate the reference of one case or of every case under a fresh cache-busting prefix (a full prefill).
 
-    Every case gets a record, failed ones included, so later phases see the whole case set.
-    The accepted prefix is the one later replays reuse to read the blocks this phase stored.
+    References accumulate across reference phases: a phase adds or replaces the records of its cases and keeps
+    the others, storing each record as soon as it is ready. Every selected case gets a record, failed ones
+    included, so later phases see it. The accepted prefix is the one later replays reuse to read its blocks.
+
+    With a worker alias every request is pinned to the worker the routing file maps it to, read when the phase
+    starts; when the alias cannot be resolved nothing is sent and every selected case gets an ERROR record.
     """
 
-    name = "reference"
-
-    def __init__(self, context: PhaseContext) -> None:
+    def __init__(
+        self,
+        context: PhaseContext,
+        name: str = "reference",
+        case_id: str | None = None,
+        worker_alias: str | None = None,
+    ) -> None:
         self.context = context
+        self.name = name
+        self.case_id = case_id
+        self.worker_alias = worker_alias
 
-    def run(self, state: RunState) -> None:
+    def _store(self, state: RunState, record: ReferenceRecord) -> None:
+        records = state.reference_records()
+        records[record.case.case_id] = record
+
         state.reference_set = ReferenceSet(
-            created_at=utc_now(),
+            created_at=state.reference_set.created_at if state.reference_set else utc_now(),
             model=self.context.model,
             temperature=self.context.temperature,
             max_tokens=self.context.max_tokens,
-            records=[self._record(case) for case in state.cases],
+            records=[records[case.case_id] for case in state.cases if case.case_id in records],
         )
 
-    def _record(self, case: Case) -> ReferenceRecord:
-        label = f"reference, case={case.case_id}"
+    def _failed_record(self, case: Case, error: str) -> ReferenceRecord:
+        console.print(f"  {escape(self.name)} [bold]{escape(case.case_id)}[/]: ERROR ({escape(error)})")
+
+        return ReferenceRecord(
+            case=case,
+            prefix="",
+            answer="",
+            status=ResultStatus.ERROR,
+            error=error,
+            worker_alias=self.worker_alias,
+        )
+
+    def _record(self, case: Case, route: Route | None) -> ReferenceRecord:
+        label = f"{self.name}, case={case.case_id}"
 
         def generate(prefix: str) -> RunResult:
-            return _send(self.context, case, prefix, label)
+            return _send(self.context, case, prefix, label, route)
 
         attempts = prepare_reference(
             generate,
@@ -186,7 +212,7 @@ class ReferencePhase(Phase):
         status = _generation_status(accepted, ResultStatus.REFERENCE_INCOMPLETE)
 
         console.print(
-            f"  reference [bold]{escape(case.case_id)}[/]: {status.value} "
+            f"  {escape(self.name)} [bold]{escape(case.case_id)}[/]: {status.value} "
             f"({len(attempts)} attempt(s), {escape(describe_generation(accepted))})"
         )
 
@@ -195,9 +221,19 @@ class ReferencePhase(Phase):
             prefix=accepted.unique_prefix or "",
             answer=accepted.answer,
             status=status,
-            attempts=[reference_attempt_log(attempt) for attempt in attempts],
+            attempts=[reference_attempt_log(attempt, route) for attempt in attempts],
             error=accepted.error,
+            routed_worker_id=accepted.routed_worker_id,
+            **_route_fields(route),
         )
+
+    def run(self, state: RunState) -> None:
+        cases = [case for case in state.cases if self.case_id in (None, case.case_id)]
+        route, route_error = _resolve_route(self.context, self.worker_alias)
+
+        for case in cases:
+            record = self._failed_record(case, route_error) if route_error else self._record(case, route)
+            self._store(state, record)
 
 
 class ReplayPhase(Phase):
@@ -337,21 +373,24 @@ class EvaluatePhase(Phase):
         self.verbose = verbose
 
     def run(self, state: RunState) -> None:
-        if state.reference_set is None:
-            return
-
-        references = {record.case.case_id: record for record in state.reference_set.records}
+        cases = {case.case_id: case for case in state.cases}
+        references = state.reference_records()
 
         for replay in state.replays.values():
             for attempt in replay.attempts:
-                result = self._result(replay.name, references[attempt.case_id], attempt)
+                result = self._result(replay.name, cases[attempt.case_id], references.get(attempt.case_id), attempt)
                 state.results.append(result)
 
                 if self.on_result:
                     self.on_result(result)
 
-    def _verdict(self, record: ReferenceRecord, attempt: ReplayAttempt) -> tuple[EvaluationResult, ResultStatus]:
-        case = record.case
+    def _verdict(
+        self,
+        case: Case,
+        record: ReferenceRecord | None,
+        attempt: ReplayAttempt,
+    ) -> tuple[EvaluationResult, ResultStatus]:
+        """A PASS attempt was sent under a complete reference, so its record exists."""
 
         if attempt.status != ResultStatus.PASS:
             reasoning = attempt.error or f"[{attempt.status.value}, not evaluated]"
@@ -373,16 +412,15 @@ class EvaluatePhase(Phase):
 
         return evaluation, ResultStatus.PASS if evaluation.passed else ResultStatus.FAIL
 
-    def _result(self, phase: str, record: ReferenceRecord, attempt: ReplayAttempt) -> TestResult:
-        case = record.case
-        evaluation, status = self._verdict(record, attempt)
+    def _result(self, phase: str, case: Case, record: ReferenceRecord | None, attempt: ReplayAttempt) -> TestResult:
+        evaluation, status = self._verdict(case, record, attempt)
 
         result = TestResult(
             scenario_id=case.scenario_id,
             iteration=attempt.seq,
             question=case.question,
             target_answer=attempt.answer,
-            reference_answer=record.answer,
+            reference_answer=record.answer if record else "",
             evaluation=evaluation,
             status=status,
             error=attempt.error,

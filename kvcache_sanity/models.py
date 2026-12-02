@@ -153,6 +153,9 @@ class ReferenceAttemptLog(BaseModel):
     truncation: Optional[str] = None
     truncated_in_reasoning: Optional[bool] = None
     error: Optional[str] = None
+    worker_alias: Optional[str] = None
+    backend_instance_id: Optional[int] = None
+    routed_worker_id: Optional[int] = None
 
 
 class RunLog(BaseModel):
@@ -210,6 +213,9 @@ class ReferenceRecord(BaseModel):
     status: ResultStatus
     attempts: list[ReferenceAttemptLog] = []
     error: Optional[str] = None
+    worker_alias: Optional[str] = None  # plan alias the reference was pinned to; None when unpinned
+    backend_instance_id: Optional[int] = None  # Dynamo instance id the alias mapped to
+    routed_worker_id: Optional[int] = None  # Dynamo worker that served the accepted attempt
 
 
 class ReferenceSet(BaseModel):

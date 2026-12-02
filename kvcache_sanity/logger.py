@@ -13,6 +13,7 @@ from kvcache_sanity.models import (
     Scenario,
     TestResult,
 )
+from kvcache_sanity.routing import Route
 from kvcache_sanity.runner import is_complete
 
 _DOC_TRUNCATE_LIMIT = 200
@@ -36,7 +37,7 @@ def _truncate_messages(messages: list[dict]) -> list[MessageLog]:
     return result
 
 
-def reference_attempt_log(attempt: RunResult) -> ReferenceAttemptLog:
+def reference_attempt_log(attempt: RunResult, route: Route | None = None) -> ReferenceAttemptLog:
     return ReferenceAttemptLog(
         prefix=attempt.unique_prefix or "",
         answer=attempt.answer,
@@ -51,6 +52,9 @@ def reference_attempt_log(attempt: RunResult) -> ReferenceAttemptLog:
         truncation=attempt.truncation,
         truncated_in_reasoning=attempt.truncated_in_reasoning,
         error=attempt.error,
+        worker_alias=route.alias if route else None,
+        backend_instance_id=route.backend_instance_id if route else None,
+        routed_worker_id=attempt.routed_worker_id,
     )
 
 
