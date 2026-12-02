@@ -118,6 +118,16 @@ def make_client(base_url: str, api_key: str, timeout: float = DEFAULT_REQUEST_TI
     )
 
 
+def _routed_worker_id(response) -> int | None:
+    """Dynamo's nvext.worker_id.decode_worker_id; present only when the request asked for extra_fields worker_id."""
+
+    nvext = (getattr(response, "model_extra", None) or {}).get("nvext")
+    worker = nvext.get("worker_id") if isinstance(nvext, dict) else None
+    worker_id = worker.get("decode_worker_id") if isinstance(worker, dict) else None
+
+    return worker_id if isinstance(worker_id, int) and not isinstance(worker_id, bool) else None
+
+
 def _call_api(
     client: OpenAI,
     model: str,
@@ -126,6 +136,7 @@ def _call_api(
     label: str = "",
     temperature: float = 0.1,
     empty_retries: int = _MAX_EMPTY_RETRIES,
+    extra_body: dict | None = None,
 ) -> RunResult:
     """Call the chat completions API, retrying on empty answers and warning on truncation.
 
@@ -135,10 +146,13 @@ def _call_api(
 
     A request that fails (connection error, timeout, HTTP error status) is not retried: the
     returned run carries the error and no answer.
+
+    extra_body is merged into the request body, e.g. Dynamo nvext; without it the body is unchanged.
     """
 
     tag = escape(f" [{label}]") if label else ""
     run = RunResult(answer="", messages=messages)
+    options = {"extra_body": extra_body} if extra_body else {}
 
     for attempt in range(empty_retries + 1):
         started_at = utc_now()
@@ -149,6 +163,7 @@ def _call_api(
                 messages=messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                **options,
             )
         except API_ERRORS as exc:
             error = f"{type(exc).__name__}: {exc}"
@@ -184,6 +199,7 @@ def _call_api(
             started_at=started_at,
             finished_at=finished_at,
             reasoning_tokens=getattr(details, "reasoning_tokens", None),
+            routed_worker_id=_routed_worker_id(response),
         )
 
         if run.finish_reason == "length":

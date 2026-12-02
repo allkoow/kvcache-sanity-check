@@ -102,6 +102,8 @@ class RunResult:
     truncation: Optional[str] = None
     # Set only for finish_reason == "length": True when the cut happened before the final answer began.
     truncated_in_reasoning: Optional[bool] = None
+    # Dynamo nvext.worker_id.decode_worker_id: the worker that served a request asking for it.
+    routed_worker_id: Optional[int] = None
 
 
 # ---------------------------------------------------------------------------

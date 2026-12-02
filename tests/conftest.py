@@ -19,12 +19,21 @@ scenarios:
 """
 
 
-def make_response(content: str, finish_reason: str = "stop", request_id: str = "req-1") -> SimpleNamespace:
+def make_response(
+    content: str,
+    finish_reason: str = "stop",
+    request_id: str = "req-1",
+    worker_id: int | None = None,
+) -> SimpleNamespace:
     message = SimpleNamespace(content=content, reasoning_content=None)
     choice = SimpleNamespace(message=message, finish_reason=finish_reason)
     usage = SimpleNamespace(completion_tokens=len(content.split()), completion_tokens_details=None)
+    response = SimpleNamespace(id=request_id, choices=[choice], usage=usage)
 
-    return SimpleNamespace(id=request_id, choices=[choice], usage=usage)
+    if worker_id is not None:
+        response.model_extra = {"nvext": {"worker_id": {"decode_worker_id": worker_id}}}
+
+    return response
 
 
 def make_request() -> httpx.Request:

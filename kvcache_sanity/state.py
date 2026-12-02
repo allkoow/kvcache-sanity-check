@@ -54,6 +54,12 @@ class StateDir:
     def control_dir(self) -> Path:
         return self.path / "control"
 
+    @property
+    def routing_path(self) -> Path:
+        """Worker alias to Dynamo backend_instance_id, written by the orchestrating test."""
+
+        return self.control_dir / "routing.json"
+
     def save_reference_set(self, reference_set: ReferenceSet) -> None:
         write_atomic(self.reference_set_path, reference_set.model_dump_json(indent=2))
 
