@@ -225,6 +225,7 @@ class ReplayAttempt(BaseModel):
     """One replayed request: PASS when the generation is complete, else TARGET_INCOMPLETE, ERROR or TIMEOUT.
 
     A case without a complete reference is not sent and carries the reference status instead.
+    A pinned request the response does not prove served by its worker is ERROR.
     """
 
     case_id: str
@@ -239,6 +240,9 @@ class ReplayAttempt(BaseModel):
     request_id: str = ""
     truncation: Optional[str] = None
     error: Optional[str] = None
+    worker_alias: Optional[str] = None  # plan alias the request was pinned to; None when unpinned
+    backend_instance_id: Optional[int] = None  # Dynamo instance id the alias mapped to
+    routed_worker_id: Optional[int] = None  # Dynamo worker that served the request, from nvext.worker_id
 
 
 class ReplayRun(BaseModel):

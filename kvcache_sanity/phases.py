@@ -4,6 +4,7 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from openai import OpenAI
 from rich.console import Console
@@ -29,6 +30,7 @@ from kvcache_sanity.models import (
     RunResult,
     TestResult,
 )
+from kvcache_sanity.routing import Route, read_route, routing_error
 from kvcache_sanity.runner import (
     _call_api,
     describe_generation,
@@ -43,13 +45,17 @@ console = Console()
 
 @dataclass(frozen=True)
 class PhaseContext:
-    """Target server settings shared by the phases that send the evaluated conversations."""
+    """Target server settings shared by the phases that send the evaluated conversations.
+
+    routing_path is the routing file that maps the worker aliases of plan steps to Dynamo instance ids.
+    """
 
     target_client: OpenAI
     model: str
     max_tokens: int
     temperature: float
     reference_retries: int
+    routing_path: Path | None = None
 
 
 @dataclass
@@ -66,6 +72,14 @@ class RunState:
             raise ValueError("no reference set: run the reference phase first")
 
         return self.reference_set
+
+    def reference_records(self) -> dict[str, ReferenceRecord]:
+        """The latest reference record of every case referenced so far, by case id."""
+
+        if self.reference_set is None:
+            return {}
+
+        return {record.case.case_id: record for record in self.reference_set.records}
 
 
 class Phase(ABC):
@@ -84,16 +98,37 @@ class Phase(ABC):
 
 
 def _generation_status(run: RunResult, incomplete: ResultStatus) -> ResultStatus:
-    if is_complete(run):
-        return ResultStatus.PASS
-
     if run.error:
         return ResultStatus.TIMEOUT if run.timed_out else ResultStatus.ERROR
+
+    if is_complete(run):
+        return ResultStatus.PASS
 
     return incomplete
 
 
-def _send(context: PhaseContext, case: Case, prefix: str, label: str) -> RunResult:
+def _resolve_route(context: PhaseContext, alias: str | None) -> tuple[Route | None, str | None]:
+    """The route of a step pinned to alias, or why it cannot be pinned; (None, None) for an unpinned step."""
+
+    if alias is None:
+        return None, None
+
+    try:
+        return read_route(context.routing_path, alias), None
+    except ValueError as exc:
+        return None, str(exc)
+
+
+def _route_fields(route: Route | None) -> dict:
+    if route is None:
+        return {}
+
+    return {"worker_alias": route.alias, "backend_instance_id": route.backend_instance_id}
+
+
+def _send(context: PhaseContext, case: Case, prefix: str, label: str, route: Route | None = None) -> RunResult:
+    """Send the case under prefix; a pinned run the response does not prove served by its worker gets an error."""
+
     temperature = case.temperature if case.temperature is not None else context.temperature
 
     run = _call_api(
@@ -104,8 +139,12 @@ def _send(context: PhaseContext, case: Case, prefix: str, label: str) -> RunResu
         label,
         temperature=temperature,
         empty_retries=0,
+        extra_body=route.extra_body if route else None,
     )
     run.unique_prefix = prefix
+
+    if route and not run.error:
+        run.error = routing_error(route, run.routed_worker_id)
 
     return run
 
@@ -162,39 +201,29 @@ class ReferencePhase(Phase):
 
 
 class ReplayPhase(Phase):
-    """Send the conversation of every case with a complete reference, without judging the answers.
+    """Send the conversation of one case or of every case under its reference prefix, without judging the answers.
 
-    Every request reuses the prefix of the case's reference, so it reads the blocks the
-    reference phase stored.
+    Every request reuses the prefix of the case's latest reference, so it reads the blocks that reference stored.
+    Requests go one at a time, in rounds of one request per case, one round per iteration. With a worker alias
+    every request is pinned to the worker the routing file maps it to, read when the phase starts.
 
-    Requests go one at a time, in rounds of one request per case, one round per iteration.
-
-    A case without a complete reference is not sent; it gets one attempt carrying the
-    reference status, so no case drops out of the results.
+    A case that is not sent still gets one attempt, so no case drops out of the results: the reference status
+    when its reference is incomplete, ERROR when it has no reference yet or the alias cannot be resolved.
     """
 
-    def __init__(self, context: PhaseContext, name: str, iterations: int) -> None:
+    def __init__(
+        self,
+        context: PhaseContext,
+        name: str,
+        iterations: int,
+        case_id: str | None = None,
+        worker_alias: str | None = None,
+    ) -> None:
         self.context = context
         self.name = name
         self.iterations = iterations
-
-    def run(self, state: RunState) -> None:
-        records = state.require_reference_set().records
-        replay = ReplayRun(name=self.name, started_at=utc_now())
-        state.replays[self.name] = replay
-
-        sendable = [record for record in records if record.status == ResultStatus.PASS]
-        replay.attempts = [self._carried_attempt(record) for record in records if record.status != ResultStatus.PASS]
-
-        try:
-            for seq in range(1, self.iterations + 1):
-                for record in sendable:
-                    replay.attempts.append(self._attempt(record, seq))
-
-            replay.finished_at = utc_now()
-        finally:
-            order = {record.case.case_id: index for index, record in enumerate(records)}
-            replay.attempts.sort(key=lambda attempt: (order[attempt.case_id], attempt.seq))
+        self.case_id = case_id
+        self.worker_alias = worker_alias
 
     @staticmethod
     def _carried_attempt(record: ReferenceRecord) -> ReplayAttempt:
@@ -206,10 +235,22 @@ class ReplayPhase(Phase):
             error=record.error,
         )
 
-    def _attempt(self, record: ReferenceRecord, seq: int) -> ReplayAttempt:
+    def _failed_attempt(self, case_id: str, prefix: str, error: str) -> ReplayAttempt:
+        console.print(f"  {escape(self.name)} [bold]{escape(case_id)}[/]: ERROR ({escape(error)})")
+
+        return ReplayAttempt(
+            case_id=case_id,
+            seq=1,
+            prefix=prefix,
+            status=ResultStatus.ERROR,
+            error=error,
+            worker_alias=self.worker_alias,
+        )
+
+    def _attempt(self, record: ReferenceRecord, seq: int, route: Route | None) -> ReplayAttempt:
         case = record.case
 
-        run = _send(self.context, case, record.prefix, f"replay={self.name}, case={case.case_id}, seq={seq}")
+        run = _send(self.context, case, record.prefix, f"replay={self.name}, case={case.case_id}, seq={seq}", route)
         status = _generation_status(run, ResultStatus.TARGET_INCOMPLETE)
 
         console.print(
@@ -230,7 +271,41 @@ class ReplayPhase(Phase):
             request_id=run.request_id,
             truncation=run.truncation,
             error=run.error,
+            routed_worker_id=run.routed_worker_id,
+            **_route_fields(route),
         )
+
+    def run(self, state: RunState) -> None:
+        replay = ReplayRun(name=self.name, started_at=utc_now())
+        state.replays[self.name] = replay
+
+        records = state.reference_records()
+        case_ids = [self.case_id] if self.case_id else [case.case_id for case in state.cases]
+        route, route_error = _resolve_route(self.context, self.worker_alias)
+        sendable: list[ReferenceRecord] = []
+
+        for case_id in case_ids:
+            record = records.get(case_id)
+
+            if record is None:
+                error = f"no reference for case {case_id!r} before {self.name}: add a reference step before it"
+                replay.attempts.append(self._failed_attempt(case_id, "", error))
+            elif record.status != ResultStatus.PASS:
+                replay.attempts.append(self._carried_attempt(record))
+            elif route_error:
+                replay.attempts.append(self._failed_attempt(case_id, record.prefix, route_error))
+            else:
+                sendable.append(record)
+
+        try:
+            for seq in range(1, self.iterations + 1):
+                for record in sendable:
+                    replay.attempts.append(self._attempt(record, seq, route))
+
+            replay.finished_at = utc_now()
+        finally:
+            order = {case_id: index for index, case_id in enumerate(case_ids)}
+            replay.attempts.sort(key=lambda attempt: (order[attempt.case_id], attempt.seq))
 
 
 class EvaluatePhase(Phase):
