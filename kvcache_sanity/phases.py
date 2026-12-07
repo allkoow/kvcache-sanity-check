@@ -47,7 +47,8 @@ console = Console()
 class PhaseContext:
     """Target server settings shared by the phases that send the evaluated conversations.
 
-    routing_path is the routing file that maps the worker aliases of plan steps to Dynamo instance ids.
+    routing_path is the routing file that maps the worker aliases of plan steps to Dynamo instance ids,
+    metrics_endpoints_path the one that maps them to the Prometheus /metrics URL of the worker.
     """
 
     target_client: OpenAI
@@ -56,6 +57,7 @@ class PhaseContext:
     temperature: float
     reference_retries: int
     routing_path: Path | None = None
+    metrics_endpoints_path: Path | None = None
 
 
 @dataclass

@@ -350,7 +350,9 @@ def _run_sequential_pairs(context: RunContext, scenario: Scenario, temperature: 
     type=click.Path(file_okay=False),
     metavar="DIR",
     help="Save the reference set and every replay (JSON) to DIR after each phase. "
-         "Checkpoint control files and the worker routing file live in DIR/control.",
+         "Checkpoint control files, the worker routing file and the optional metrics_endpoints.json "
+         "(worker alias to Prometheus /metrics URL) live in DIR/control. A step pinned to an alias with an "
+         "endpoint writes the worker's counter growth to DIR/metrics/<step>/server_metrics_export.json.",
 )
 @click.option(
     "--plan",
@@ -461,6 +463,7 @@ def cli(
         temperature=temperature,
         reference_retries=reference_retries,
         routing_path=run_state_dir.routing_path if run_state_dir else None,
+        metrics_endpoints_path=run_state_dir.metrics_endpoints_path if run_state_dir else None,
     )
     cases = build_cases(scenarios, documents)
 

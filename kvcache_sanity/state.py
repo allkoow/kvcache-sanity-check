@@ -60,6 +60,18 @@ class StateDir:
 
         return self.control_dir / "routing.json"
 
+    @property
+    def metrics_endpoints_path(self) -> Path:
+        """Worker alias to Prometheus /metrics URL, written by the orchestrating test."""
+
+        return self.control_dir / "metrics_endpoints.json"
+
+    def metrics_export_path(self, step_name: str) -> Path:
+        if not _NAME_RE.fullmatch(step_name):
+            raise ValueError(f"step name {step_name!r} must match {_NAME_RE.pattern}")
+
+        return self.path / "metrics" / step_name / "server_metrics_export.json"
+
     def save_reference_set(self, reference_set: ReferenceSet) -> None:
         write_atomic(self.reference_set_path, reference_set.model_dump_json(indent=2))
 

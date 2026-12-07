@@ -3,6 +3,18 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Server metrics of pinned plan steps: when `<state-dir>/control/metrics_endpoints.json` maps a step's worker
+  alias to its Prometheus `/metrics` URL (`{"W1": "http://host:9090/metrics", ...}`), every
+  `reference[:CASE]@ALIAS` and `replay[:CASE]@ALIAS` step writes the counter growth of that worker during the
+  step to `<state-dir>/metrics/<step-name>/server_metrics_export.json`, in the aiperf 0.8 layout. The after
+  scrape waits until the `lmcache:*` counters have stayed unchanged for 12 s (at most 60 s); scrape errors
+  are recorded in the file and never fail the step. Without an endpoint for the alias nothing is scraped.
+- Dependency on `prometheus-client`.
+
 ## [0.2.0] - 2026-11-19
 
 Changes since v0.1.3.

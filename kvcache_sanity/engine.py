@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from rich.console import Console
 from rich.markup import escape
 
+from kvcache_sanity.metrics import StepMetrics, start_step_metrics
 from kvcache_sanity.phases import Phase, PhaseContext, ReferencePhase, ReplayPhase, RunState
 from kvcache_sanity.runner import utc_now
 from kvcache_sanity.state import StateDir, write_atomic
@@ -133,6 +134,15 @@ def wait_for_checkpoint(checkpoint: Checkpoint, state_dir: StateDir, timeout: fl
     return False
 
 
+def _start_metrics(step: Phase, state_dir: StateDir | None) -> StepMetrics | None:
+    """Scrape the worker a step is pinned to before it runs; None for an unpinned step."""
+
+    if state_dir is None or not isinstance(step, (ReferencePhase, ReplayPhase)) or not step.worker_alias:
+        return None
+
+    return start_step_metrics(step.context.metrics_endpoints_path, step.worker_alias)
+
+
 def run_phases(
     steps: list[Step],
     state: RunState,
@@ -143,7 +153,8 @@ def run_phases(
 
     Ctrl+C, SIGTERM, an aborted checkpoint or one that timed out stops the run; of the remaining
     phases only those with runs_after_interrupt still run, on what the earlier phases finished.
-    With state_dir the artifacts are saved after every phase, interrupted ones included.
+    With state_dir the artifacts are saved after every phase, interrupted ones included, and a phase pinned to
+    a worker alias with a metrics endpoint gets the counter growth of that worker in metrics/<name>.
     Checkpoints need state_dir: their control files live in it.
     """
 
@@ -154,6 +165,7 @@ def run_phases(
             continue
 
         console.print(f"[bold cyan]{escape(step.name)}[/]")
+        step_metrics = None
 
         try:
             if isinstance(step, Checkpoint):
@@ -162,6 +174,7 @@ def run_phases(
 
                 interrupted = not wait_for_checkpoint(step, state_dir, checkpoint_timeout)
             else:
+                step_metrics = _start_metrics(step, state_dir)
                 step.run(state)
         except KeyboardInterrupt:
             interrupted = True
@@ -169,6 +182,13 @@ def run_phases(
         finally:
             if state_dir and isinstance(step, Phase):
                 save_state(state, state_dir)
+
+        if step_metrics:
+            try:
+                step_metrics.finish(state_dir.metrics_export_path(step.name))
+            except KeyboardInterrupt:
+                interrupted = True
+                console.print(f"[bold yellow]Interrupted[/] while scraping the metrics of {escape(step.name)}")
 
         console.print()
 

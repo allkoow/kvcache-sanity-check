@@ -78,6 +78,56 @@ Exits with code 0 if all scenarios pass, 1 if any fail — suitable for CI.
 
 A config file is auto-discovered at `./kvcache-check.yaml` or `~/.config/kvcache-check/config.yaml`. All CLI flags can be set there. See `kvcache-check.yaml.example`.
 
+## Server metrics of pinned plan steps
+
+A plan step pinned to a worker alias (`reference[:CASE]@ALIAS`, `replay[:CASE]@ALIAS`) can record how the
+Prometheus counters of that worker grew during the step. The orchestrating test writes
+`<state-dir>/control/metrics_endpoints.json` next to `control/routing.json`, mapping each alias to the
+worker's `/metrics` URL:
+
+```json
+{"W1": "http://daria01:9090/metrics", "W4": "http://daria04:9090/metrics"}
+```
+
+The file is read when a pinned step starts. The worker is scraped once before the step and again after it
+until every `lmcache:*` counter has stayed unchanged for 12 s (LMCache flushes its counters only every 10 s),
+polling every 2 s and giving up after 60 s. Every counter family (`lmcache:*`, `vllm:*`, ...) is kept, with
+the growth during the step per label set, in `<state-dir>/metrics/<step-name>/server_metrics_export.json`
+(`reference-1`, `replay-2`, ... as named by the plan). The file follows the aiperf 0.8
+`server_metrics_export.json` layout:
+
+```json
+{
+  "schema_version": "1.0",
+  "summary": {
+    "endpoints_configured": ["http://daria04:9090/metrics"],
+    "endpoints_successful": ["http://daria04:9090/metrics"],
+    "start_time": "2026-12-07T12:00:00+00:00",
+    "end_time": "2026-12-07T12:00:30+00:00",
+    "worker_alias": "W4",
+    "settled": true,
+    "errors": []
+  },
+  "metrics": {
+    "lmcache:num_hit_tokens": {
+      "type": "counter",
+      "series": [
+        {"endpoint_url": "http://daria04:9090/metrics", "labels": {"worker_id": "0"}, "stats": {"total": 4096}}
+      ]
+    }
+  }
+}
+```
+
+- A series missing from the before scrape counts from 0.
+- `settled` is false when the counters did not settle in time or the wait was interrupted; the last scrape
+  is used.
+- A scrape error never fails the step: it is listed in `errors` and `endpoints_successful` is empty.
+- Each file holds one worker only: `lmcache:*` series of different hosts carry identical labels (`worker_id`
+  is the TP rank).
+- Without the endpoints file, or without an entry for the alias, the step runs as usual with a warning and
+  writes no metrics. Unpinned steps are never scraped.
+
 ## Reviewing logs with the TUI
 
 Run with `--log-file` to save traces, then browse them interactively:
