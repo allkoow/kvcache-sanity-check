@@ -133,14 +133,17 @@ def test_unpinned_step_waits_for_mp_and_exports_both_endpoints(tmp_path, monkeyp
         # A second batch lands after the original settle deadline.
         loaded = 10 + int(clock.now >= 2) + int(clock.now >= 6)
         name = "lmcache_mp_num_chunks_loaded_total"
+        ticks = "lmcache_mp_l1_eviction_loop_ticks_total"
 
-        return f"# TYPE {name} counter\n{name} {loaded}\n"
+        return f"# TYPE {name} counter\n{name} {loaded}\n# TYPE {ticks} counter\n{ticks} {clock.now}\n"
 
     monkeypatch.setattr(metrics, "fetch", scrape)
     run_phases([ReferencePhase(_context(state_dir))], RunState(cases=[CASE]), state_dir)
 
     export = json.loads(state_dir.metrics_export_path("reference").read_text())
     assert export["summary"]["endpoints_successful"] == [URL, mp_url]
+    assert export["summary"]["settled"] is True
+    assert export["metrics"]["lmcache_mp_l1_eviction_loop_ticks"]["series"][0]["stats"]["total"] > 0
     assert export["metrics"]["vllm:prompt_tokens"]["series"][0]["endpoint_url"] == URL
     assert export["metrics"]["lmcache_mp_num_chunks_loaded"]["series"] == [
         {"endpoint_url": mp_url, "labels": {}, "stats": {"total": 2.0}}

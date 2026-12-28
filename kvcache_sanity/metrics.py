@@ -80,7 +80,12 @@ def read_endpoints(path: Path | None, alias: str | None) -> list[str]:
 
 
 def _lmcache(counters: dict[SeriesKey, float]) -> dict[SeriesKey, float]:
-    return {key: value for key, value in counters.items() if key[0].startswith(("lmcache:", "lmcache_mp_"))}
+    # MP counts each L1 eviction loop tick even when there is no KV activity.
+    return {
+        key: value
+        for key, value in counters.items()
+        if key[0].startswith(("lmcache:", "lmcache_mp_")) and key[0] != "lmcache_mp_l1_eviction_loop_ticks"
+    }
 
 
 class StepMetrics:

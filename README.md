@@ -123,8 +123,9 @@ worker. For example, collect both vLLM and LMCache MP counters on the local node
 ```
 
 The file is read when each reference or replay step starts. Each endpoint is scraped once before the step
-and again after it until every `lmcache:*` and `lmcache_mp_*` counter has stayed unchanged for 12 s,
-polling every 2 s and giving up after 60 s. Every counter family (`lmcache:*`, `vllm:*`, ...) is kept, with
+and then every 2 s for up to 60 s. The step settles when `lmcache:*` and `lmcache_mp_*` counters have
+stayed unchanged for 12 s. The check ignores only `lmcache_mp_l1_eviction_loop_ticks`, which advances
+even when the server is idle. The export includes this counter and all other counter families, with
 the growth during the step per label set, in `<state-dir>/metrics/<step-name>/server_metrics_export.json`
 (`reference-1`, `replay-2`, ... as named by the plan). The file follows the aiperf 0.8
 `server_metrics_export.json` layout:
