@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 from kvcache_sanity import metrics
 from kvcache_sanity.cases import messages_sha256
@@ -112,3 +113,62 @@ def test_unpinned_step_or_missing_endpoints_file_writes_nothing(tmp_path, monkey
     run_phases(steps, RunState(cases=[CASE]), state_dir)
 
     assert not (tmp_path / "metrics").exists()
+
+
+def test_unpinned_step_waits_for_mp_and_exports_both_endpoints(tmp_path, monkeypatch):
+    state_dir = StateDir(tmp_path)
+    state_dir.control_dir.mkdir()
+    mp_url = "http://localhost:18080/metrics"
+    state_dir.metrics_endpoints_path.write_text(json.dumps({"*": [URL, mp_url]}))
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    clock.sleep = lambda seconds: setattr(clock, "now", clock.now + seconds)
+    monkeypatch.setattr(metrics, "time", clock)
+    monkeypatch.setattr(metrics, "SETTLE_SECONDS", 4.0)
+
+    def scrape(url: str) -> str:
+        if url == URL:
+            return BEFORE
+
+        # A second batch lands after the original settle deadline.
+        loaded = 10 + int(clock.now >= 2) + int(clock.now >= 6)
+        name = "lmcache_mp_num_chunks_loaded_total"
+
+        return f"# TYPE {name} counter\n{name} {loaded}\n"
+
+    monkeypatch.setattr(metrics, "fetch", scrape)
+    run_phases([ReferencePhase(_context(state_dir))], RunState(cases=[CASE]), state_dir)
+
+    export = json.loads(state_dir.metrics_export_path("reference").read_text())
+    assert export["summary"]["endpoints_successful"] == [URL, mp_url]
+    assert export["metrics"]["vllm:prompt_tokens"]["series"][0]["endpoint_url"] == URL
+    assert export["metrics"]["lmcache_mp_num_chunks_loaded"]["series"] == [
+        {"endpoint_url": mp_url, "labels": {}, "stats": {"total": 2.0}}
+    ]
+
+
+def test_missing_mp_baseline_cannot_turn_cumulative_counts_into_hits(tmp_path, monkeypatch):
+    mp_url = "http://localhost:18080/metrics"
+    worker = iter([BEFORE, AFTER])
+
+    def scrape(url: str) -> str:
+        if url == URL:
+            return next(worker)
+        if not available:
+            raise TimeoutError("MP not ready")
+
+        return "# TYPE lmcache_mp_lookup_hit_tokens_total counter\nlmcache_mp_lookup_hit_tokens_total 4096\n"
+
+    monkeypatch.setattr(metrics, "fetch", scrape)
+    monkeypatch.setattr(metrics, "SETTLE_SECONDS", 0.0)
+    available = False
+    step = metrics.StepMetrics("W1", [URL, mp_url])
+    available = True
+    path = tmp_path / "metrics.json"
+    step.finish(path)
+    export = json.loads(path.read_text())
+
+    assert export["summary"]["endpoints_successful"] == [URL]
+    assert not export["summary"]["settled"]
+    assert "lmcache_mp_lookup_hit_tokens" not in export["metrics"]
+    assert export["metrics"]["vllm:prompt_tokens"]["series"][0]["stats"]["total"] == 20.0

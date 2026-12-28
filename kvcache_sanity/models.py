@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from enum import Enum
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 from typing import Literal, Optional
 
 
@@ -140,6 +140,10 @@ class MessageLog(BaseModel):
 
 
 class ReferenceAttemptLog(BaseModel):
+    """One generation attempt saved with its reference."""
+
+    model_config = ConfigDict(extra="forbid")
+
     prefix: str
     answer: str
     finish_reason: str
@@ -193,6 +197,8 @@ class RunLog(BaseModel):
 class Case(BaseModel):
     """One evaluated question: the exact conversation sent, without a cache-busting prefix."""
 
+    model_config = ConfigDict(extra="forbid")
+
     case_id: str
     scenario_id: str
     question: str
@@ -207,6 +213,8 @@ class Case(BaseModel):
 class ReferenceRecord(BaseModel):
     """Reference answer for one case: PASS when complete, else REFERENCE_INCOMPLETE, ERROR or TIMEOUT."""
 
+    model_config = ConfigDict(extra="forbid")
+
     case: Case
     prefix: str  # prefix of the accepted (last) attempt; replays reuse it to read its cached blocks
     answer: str
@@ -219,6 +227,10 @@ class ReferenceRecord(BaseModel):
 
 
 class ReferenceSet(BaseModel):
+    """Saved conversations and generation settings for a later replay."""
+
+    model_config = ConfigDict(extra="forbid")
+
     schema_version: int = 1
     created_at: str
     model: str

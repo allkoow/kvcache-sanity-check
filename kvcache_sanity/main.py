@@ -23,9 +23,11 @@ from kvcache_sanity.evaluator import (
 )
 from kvcache_sanity.logger import RunLogger
 from kvcache_sanity.models import (
+    Case,
     Document,
     EvaluationResult,
     EvaluationTrace,
+    ReferenceSet,
     ResultStatus,
     RunResult,
     Scenario,
@@ -46,8 +48,8 @@ from kvcache_sanity.scenarios import find_named_scenarios, load_scenarios
 from kvcache_sanity import report
 from kvcache_sanity.cases import build_cases
 from kvcache_sanity.engine import DEFAULT_CHECKPOINT_TIMEOUT, Checkpoint, parse_plan, run_phases
-from kvcache_sanity.phases import EvaluatePhase, PhaseContext, ReferencePhase, ReplayPhase, RunState
-from kvcache_sanity.state import StateDir
+from kvcache_sanity.phases import EvaluatePhase, PhaseContext, ReferencePhase, ReplayPhase, RunState, reference_result
+from kvcache_sanity.state import StateDir, load_reference_set
 
 console = Console()
 
@@ -267,6 +269,45 @@ def _run_sequential_pairs(context: RunContext, scenario: Scenario, temperature: 
                                        reference_attempts=reference.attempts)
 
 
+def _read_replay_input(path: Path, model: str) -> ReferenceSet:
+    try:
+        saved = load_reference_set(path, model)
+    except (OSError, ValueError) as exc:
+        raise click.BadParameter(str(exc), param_hint="--reference-set") from exc
+
+    ctx = click.get_current_context()
+
+    for name, value in (("temperature", saved.temperature), ("max_tokens", saved.max_tokens)):
+        if ctx.get_parameter_source(name) != click.core.ParameterSource.DEFAULT and ctx.params[name] != value:
+            raise click.UsageError(f"--{name.replace('_', '-')} differs from the saved value {value}")
+
+    return saved
+
+
+def _load_cases(
+    scenarios_file: str | Path | None, corpus_dir: str | None, saved: ReferenceSet | None
+) -> tuple[dict[str, Document], list[Scenario], list[Case]]:
+    """Use saved conversations directly and check any explicitly supplied inputs against them."""
+
+    if saved is not None and not scenarios_file and not corpus_dir:
+        return {}, [], [record.case for record in saved.records]
+
+    documents = load_documents(Path(corpus_dir) if corpus_dir else None)
+    scenarios = load_scenarios(scenarios_file)
+    cases = build_cases(scenarios, documents)
+
+    if saved is None:
+        return documents, scenarios, cases
+
+    current = {case.case_id: case for case in cases}
+
+    for record in saved.records:
+        if current.get(record.case.case_id) != record.case:
+            raise click.UsageError(f"case {record.case.case_id!r} differs from --reference-set")
+
+    return documents, scenarios, [record.case for record in saved.records]
+
+
 @click.command(cls=_ConfigFileCommand)
 @click.option("--config", "-c", default=None, is_eager=True, expose_value=False,
               type=click.Path(), metavar="PATH",
@@ -311,7 +352,7 @@ def _run_sequential_pairs(context: RunContext, scenario: Scenario, temperature: 
               type=click.IntRange(min=0),
               help="Extra reference generations, each under a fresh cache-busting prefix, when the reference "
                    "is truncated or empty. Target answers are never retried.")
-@click.option("--iterations", default=1, show_default=True, type=int,
+@click.option("--iterations", default=1, show_default=True, type=click.IntRange(min=1),
               help="Number of times to run each scenario. "
                    "Multiple iterations help catch flaky caching failures.")
 @click.option("--threshold", default=0.7, show_default=True, type=float,
@@ -351,8 +392,15 @@ def _run_sequential_pairs(context: RunContext, scenario: Scenario, temperature: 
     metavar="DIR",
     help="Save the reference set and every replay (JSON) to DIR after each phase. "
          "Checkpoint control files, the worker routing file and the optional metrics_endpoints.json "
-         "(worker alias to Prometheus /metrics URL) live in DIR/control. A step pinned to an alias with an "
-         "endpoint writes the worker's counter growth to DIR/metrics/<step>/server_metrics_export.json.",
+         "(worker alias to one or more Prometheus URLs, '*' for unpinned steps) live in DIR/control. "
+         "Counter deltas are written to DIR/metrics/<step>/server_metrics_export.json.",
+)
+@click.option(
+    "--reference-set",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    metavar="FILE",
+    help="Replay a saved reference_set.json with its original messages, prefixes and generation settings. "
+         "Only replay and wait steps are allowed. The model must match the saved run.",
 )
 @click.option(
     "--plan",
@@ -362,7 +410,9 @@ def _run_sequential_pairs(context: RunContext, scenario: Scenario, temperature: 
          "of CASE (default: every case) under a fresh cache-busting prefix; references accumulate, a later one "
          "replaces the earlier one of its case. 'replay[:CASE][@ALIAS]' sends CASE (default: every case) "
          "--iterations times under its latest reference prefix. 'wait' pauses at a checkpoint. A plan without "
-         "a reference step starts with one for every case. Steps are named reference-N, replay-N and wait-N in "
+         "a reference step starts with one for every case unless --reference-set is given. "
+         "Use 'reference' with --state-dir to save references without replaying. "
+         "Steps are named reference-N, replay-N and wait-N in "
          "plan order. At a checkpoint the run writes DIR/control/wait-N.waiting and goes on once wait-N.continue "
          "appears; wait-N.abort or the timeout skips the remaining steps, evaluates what came in and fails the "
          "run. @ALIAS pins every request of the step to a Dynamo worker: its backend_instance_id is read from "
@@ -385,7 +435,7 @@ def cli(
     judge_url, judge_model, judge_api_key,
     temperature, judge_temperature, judge_max_tokens, judge_retries, judge_structured, request_timeout,
     reference_retries, iterations, threshold, scenarios_name, scenarios_file, corpus_dir,
-    max_tokens, judge_prompt, log_file, accuracy_csv, state_dir, plan, checkpoint_timeout, verbose,
+    max_tokens, judge_prompt, log_file, accuracy_csv, state_dir, reference_set, plan, checkpoint_timeout, verbose,
 ):
     """Sanity-check LLM output correctness when using offloaded KV cache.
 
@@ -398,15 +448,18 @@ def cli(
     if scenarios_name and scenarios_file:
         raise click.UsageError("--scenarios and --scenarios-file are mutually exclusive.")
 
-    corpus_path = Path(corpus_dir) if corpus_dir else None
-    documents = load_documents(corpus_path)
-
     if scenarios_name:
         try:
             scenarios_file = find_named_scenarios(scenarios_name)
         except FileNotFoundError as exc:
             raise click.BadParameter(str(exc), param_hint="--scenarios")
-    scenarios = load_scenarios(scenarios_file)
+
+    saved = _read_replay_input(reference_set, model) if reference_set is not None else None
+
+    if saved is not None:
+        temperature, max_tokens = saved.temperature, saved.max_tokens
+
+    documents, scenarios, cases = _load_cases(scenarios_file, corpus_dir, saved)
 
     # Normalise base URLs — strip trailing slash
     target_base = target_url.rstrip("/")
@@ -432,7 +485,8 @@ def cli(
 
     console.print("[bold]KV Cache Sanity Check[/]")
     console.print(f"Target : {target_base}  model={model}")
-    console.print(f"Scenarios: {len(scenarios)}  iterations: {iterations}  threshold: {threshold}")
+    scenario_count = len(cases) if saved is not None else len(scenarios)
+    console.print(f"Scenarios: {scenario_count}  iterations: {iterations}  threshold: {threshold}")
     console.print(f"Temperature: {temperature}  Judge temperature: {judge_temperature}")
     console.print(f"Judge max tokens: {judge_max_tokens}  Judge retries: {judge_retries}  "
                   f"Reference retries: {reference_retries}")
@@ -465,13 +519,18 @@ def cli(
         routing_path=run_state_dir.routing_path if run_state_dir else None,
         metrics_endpoints_path=run_state_dir.metrics_endpoints_path if run_state_dir else None,
     )
-    cases = build_cases(scenarios, documents)
 
     try:
-        plan_steps = parse_plan(plan, phase_context, iterations, [case.case_id for case in cases])
+        plan_steps = parse_plan(
+            plan, phase_context, iterations, [case.case_id for case in cases], has_reference_set=saved is not None
+        )
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--plan")
 
+    reference_only = not any(isinstance(step, ReplayPhase) for step in plan_steps)
+
+    if reference_only and not state_dir:
+        raise click.UsageError("a reference-only plan needs --state-dir to save reference_set.json")
     if not state_dir and any(isinstance(step, Checkpoint) for step in plan_steps):
         raise click.UsageError("a plan with wait steps needs --state-dir: checkpoint control files live there.")
 
@@ -482,12 +541,15 @@ def cli(
         )
 
     # FIXME: the phases write no --log-file traces yet; only sequential_pairs scenarios are logged.
-    steps = [
-        *plan_steps,
-        EvaluatePhase(judge, on_result=context.record, verbose=verbose),
-    ]
-    state = RunState(cases=cases)
-    pair_scenarios = [scenario for scenario in scenarios if scenario.mode == "sequential_pairs"]
+    if not reference_only:
+        plan_steps.append(EvaluatePhase(judge, on_result=context.record, verbose=verbose))
+
+    state = RunState(cases=cases, reference_set=saved)
+    # Sequential pairs generate their own references outside the phase plan.
+    pair_scenarios = []
+
+    if not reference_only and saved is None:
+        pair_scenarios = [scenario for scenario in scenarios if scenario.mode == "sequential_pairs"]
 
     # CloudAI and Slurm stop a job with SIGTERM; handled like Ctrl+C so finished results are kept.
     previous_sigterm = signal.signal(signal.SIGTERM, _raise_interrupt)
@@ -496,11 +558,17 @@ def cli(
     try:
         if state.cases:
             interrupted = run_phases(
-                steps,
+                plan_steps,
                 state,
                 run_state_dir,
                 checkpoint_timeout,
             )
+
+        if reference_only:
+            for record in state.reference_records().values():
+                result = reference_result(record)
+                context.record(result)
+                report.print_result(result, verbose=verbose)
 
         for scenario in pair_scenarios:
             if interrupted:

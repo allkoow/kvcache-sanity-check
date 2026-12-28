@@ -87,7 +87,7 @@ def test_plan_starts_with_a_reference_only_when_it_has_none():
     assert (replay.case_id, replay.worker_alias, replay.iterations) == ("control", "W4", 2)
 
 
-@pytest.mark.parametrize("plan", ["replay,sleep", "replay:missing", "reference:control"])
+@pytest.mark.parametrize("plan", ["replay,sleep", "replay:missing", "wait"])
 def test_invalid_plan_is_rejected(plan):
     with pytest.raises(ValueError):
         parse_plan(plan, _context(FakeClient(lambda kwargs: None)), 2, ["control"])

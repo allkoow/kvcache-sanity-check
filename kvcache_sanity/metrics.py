@@ -45,12 +45,15 @@ def parse_counters(text: str) -> dict[SeriesKey, float]:
     return counters
 
 
-def read_endpoint(path: Path | None, alias: str) -> str:
-    """Look the alias up in the metrics endpoints file, a JSON object of alias to Prometheus /metrics URL.
+def read_endpoints(path: Path | None, alias: str | None) -> list[str]:
+    """Read one or more metrics URLs for a worker. The optional `*` entry covers unpinned steps.
 
     Raises:
         ValueError: no endpoints file, invalid JSON, or no URL for the alias.
     """
+
+    if alias is None and (path is None or not path.exists()):
+        return []
 
     if path is None:
         raise ValueError(f"no metrics endpoints file for worker alias {alias!r}")
@@ -62,43 +65,54 @@ def read_endpoint(path: Path | None, alias: str) -> str:
     except json.JSONDecodeError as exc:
         raise ValueError(f"metrics endpoints file {path} is not valid JSON: {exc}") from None
 
-    url = endpoints.get(alias) if isinstance(endpoints, dict) else None
+    if alias is None and isinstance(endpoints, dict) and "*" not in endpoints:
+        return []
 
-    if not isinstance(url, str) or not url:
+    urls = endpoints.get(alias or "*") if isinstance(endpoints, dict) else None
+
+    if isinstance(urls, str):
+        urls = [urls]
+
+    if not isinstance(urls, list) or not urls or not all(isinstance(url, str) and url.strip() for url in urls):
         raise ValueError(f"metrics endpoints file {path} has no URL for worker alias {alias!r}")
 
-    return url
+    return list(dict.fromkeys(urls))
 
 
 def _lmcache(counters: dict[SeriesKey, float]) -> dict[SeriesKey, float]:
-    return {key: value for key, value in counters.items() if key[0].startswith("lmcache:")}
+    return {key: value for key, value in counters.items() if key[0].startswith(("lmcache:", "lmcache_mp_"))}
 
 
 class StepMetrics:
-    """Counter growth of one worker during one pinned plan step, as an aiperf server_metrics_export.json.
+    """Collect a worker's counters and its optional LMCache MP server counters for one step.
 
-    A scrape error never fails the step: it is recorded in the export, whose endpoints_successful is then empty.
+    Scrape errors exclude the affected endpoints from `endpoints_successful`.
     """
 
-    def __init__(self, alias: str, url: str) -> None:
+    def __init__(self, alias: str | None, urls: list[str]) -> None:
         self.alias = alias
-        self.url = url
+        self.urls = urls
         self.start_time = utc_now()
         self.errors: list[str] = []
+        self.failed: set[str] = set()
         self.settled = False
         self.before = self._scrape()
-        self.after: dict[SeriesKey, float] | None = None
+        self.after: dict[str, dict[SeriesKey, float]] = {}
 
-    def _scrape(self) -> dict[SeriesKey, float] | None:
-        try:
-            return parse_counters(fetch(self.url))
-        except (OSError, ValueError, http.client.HTTPException) as exc:
-            self.errors.append(f"scrape {self.url}: {exc}")
+    def _scrape(self) -> dict[str, dict[SeriesKey, float]]:
+        snapshot = {}
 
-            return None
+        for url in self.urls:
+            try:
+                snapshot[url] = parse_counters(fetch(url))
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                self.failed.add(url)
+                self.errors.append(f"scrape {url}: {exc}")
+
+        return snapshot
 
     def _settle(self) -> None:
-        """Scrape until no lmcache:* counter changed for SETTLE_SECONDS, at most SETTLE_TIMEOUT."""
+        """Wait for both in-process and MP counters to settle within the timeout."""
 
         deadline = time.monotonic() + SETTLE_TIMEOUT
         self.after = self._scrape()
@@ -111,31 +125,35 @@ class StepMetrics:
             time.sleep(POLL_INTERVAL)
             latest = self._scrape()
 
-            if latest is None:
-                continue
-
-            if self.after is None or _lmcache(latest) != _lmcache(self.after):
+            if latest.keys() != self.after.keys() or any(
+                _lmcache(latest[url]) != _lmcache(self.after[url]) for url in latest
+            ):
                 stable_since = time.monotonic()
 
             self.after = latest
 
-        self.settled = self.after is not None
+        self.settled = not self.failed
 
     def export(self) -> dict:
+        """Keep series with identical labels from different endpoints separate."""
+
         metrics: dict[str, dict] = {}
 
-        if self.before is not None and self.after is not None:
-            for (name, labels), value in self.after.items():
+        for url, counters in self.after.items():
+            if url not in self.before:
+                continue
+
+            for (name, labels), value in counters.items():
                 series = {
-                    "endpoint_url": self.url,
+                    "endpoint_url": url,
                     "labels": dict(labels),
-                    "stats": {"total": value - self.before.get((name, labels), 0.0)},
+                    "stats": {"total": value - self.before[url].get((name, labels), 0.0)},
                 }
                 metrics.setdefault(name, {"type": "counter", "series": []})["series"].append(series)
 
         summary = {
-            "endpoints_configured": [self.url],
-            "endpoints_successful": [] if self.errors else [self.url],
+            "endpoints_configured": self.urls,
+            "endpoints_successful": [url for url in self.after if url not in self.failed],
             "start_time": self.start_time,
             "end_time": utc_now(),
             "worker_alias": self.alias,
@@ -151,23 +169,23 @@ class StepMetrics:
         When they do not settle in time, or Ctrl+C stops the wait, the last scrape is written with settled false.
         """
 
-        console.print(f"  scraping {escape(self.url)} until the lmcache counters settle")
+        console.print(f"  scraping {escape(', '.join(self.urls))} until the lmcache counters settle")
 
         try:
             self._settle()
         finally:
             write_atomic(path, json.dumps(self.export(), indent=2))
-            console.print(f"  metrics of {escape(self.alias)} written to {escape(str(path))}")
+            console.print(f"  metrics written to {escape(str(path))}")
 
 
-def start_step_metrics(endpoints_path: Path | None, alias: str) -> StepMetrics | None:
-    """Scrape the worker of alias before a pinned step; None, with a warning, when it has no endpoint."""
+def start_step_metrics(endpoints_path: Path | None, alias: str | None) -> StepMetrics | None:
+    """Take a baseline for the step when its endpoints are configured."""
 
     try:
-        url = read_endpoint(endpoints_path, alias)
-    except ValueError as exc:
+        urls = read_endpoints(endpoints_path, alias)
+    except (OSError, ValueError) as exc:
         console.print(f"  [yellow]no server metrics for this step:[/] {escape(str(exc))}")
 
         return None
 
-    return StepMetrics(alias, url)
+    return StepMetrics(alias, urls) if urls else None

@@ -78,19 +78,52 @@ Exits with code 0 if all scenarios pass, 1 if any fail — suitable for CI.
 
 A config file is auto-discovered at `./kvcache-check.yaml` or `~/.config/kvcache-check/config.yaml`. All CLI flags can be set there. See `kvcache-check.yaml.example`.
 
-## Server metrics of pinned plan steps
+## Replay after a server restart
+
+Use two separate invocations to test the first read after a restart. In the first invocation, save the
+reference without sending a replay or calling the judge.
+
+```bash
+kvcache-check --target-url http://localhost:8000 --model openai/gpt-oss-20b \
+  --scenarios-file scenarios.yaml --plan reference --reference-retries 0 --temperature 0 \
+  --state-dir r1 --accuracy-csv r1/accuracy_results.csv
+```
+
+After a successful run, restart the server and replay the saved conversations.
+
+```bash
+kvcache-check --target-url http://localhost:8000 --model openai/gpt-oss-20b \
+  --reference-set r1/reference_set.json --plan replay --iterations 1 \
+  --state-dir r2 --accuracy-csv r2/accuracy_results.csv
+```
+
+- R1 requires `--state-dir`. Its CSV reports whether each saved reference is complete. For `exact`
+  cases the answer must also contain every key fact. Only R2 measures replay correctness. Use an
+  `exact` case when the measurement window must contain a single request and no judge call.
+- R2 reads the messages, prefix, key facts, temperature and token budget from the saved file. It checks
+  the model and rejects conflicting generation settings. If supplied, scenario and corpus inputs must
+  reproduce the saved cases. Keep the saved JSON private if the documents contain sensitive data.
+- `--reference-set` allows only `wait` and `replay` steps. Without it, a replay plan still generates
+  a reference automatically when the plan has no explicit reference step. Both split modes run only
+  multi-turn cases. Sequential pairs require a normal combined run.
+- For an orchestrated test, use `--plan wait,reference,wait` and `--plan wait,replay,wait`. Each
+  invocation pauses at `control/wait-1.waiting` and `control/wait-2.waiting` in its own state directory.
+  Create the corresponding `.continue` or `.abort` file after the marker appears.
+
+## Server metrics of plan steps
 
 A plan step pinned to a worker alias (`reference[:CASE]@ALIAS`, `replay[:CASE]@ALIAS`) can record how the
 Prometheus counters of that worker grew during the step. The orchestrating test writes
 `<state-dir>/control/metrics_endpoints.json` next to `control/routing.json`, mapping each alias to the
-worker's `/metrics` URL:
+worker's `/metrics` URL or a list of URLs. Use the optional `*` entry for unpinned steps on a single
+worker. For example, collect both vLLM and LMCache MP counters on the local node.
 
 ```json
-{"W1": "http://daria01:9090/metrics", "W4": "http://daria04:9090/metrics"}
+{"*": ["http://localhost:9090/metrics", "http://localhost:18080/metrics"]}
 ```
 
-The file is read when a pinned step starts. The worker is scraped once before the step and again after it
-until every `lmcache:*` counter has stayed unchanged for 12 s (LMCache flushes its counters only every 10 s),
+The file is read when each reference or replay step starts. Each endpoint is scraped once before the step
+and again after it until every `lmcache:*` and `lmcache_mp_*` counter has stayed unchanged for 12 s,
 polling every 2 s and giving up after 60 s. Every counter family (`lmcache:*`, `vllm:*`, ...) is kept, with
 the growth during the step per label set, in `<state-dir>/metrics/<step-name>/server_metrics_export.json`
 (`reference-1`, `replay-2`, ... as named by the plan). The file follows the aiperf 0.8
@@ -122,11 +155,12 @@ the growth during the step per label set, in `<state-dir>/metrics/<step-name>/se
 - A series missing from the before scrape counts from 0.
 - `settled` is false when the counters did not settle in time or the wait was interrupted; the last scrape
   is used.
-- A scrape error never fails the step: it is listed in `errors` and `endpoints_successful` is empty.
+- A scrape error leaves the step running. It appears in `errors`, excludes that URL from
+  `endpoints_successful` and sets `settled` to false.
 - Each file holds one worker only: `lmcache:*` series of different hosts carry identical labels (`worker_id`
   is the TP rank).
 - Without the endpoints file, or without an entry for the alias, the step runs as usual with a warning and
-  writes no metrics. Unpinned steps are never scraped.
+  writes no metrics. Unpinned steps are only scraped when `*` is configured.
 
 ## Reviewing logs with the TUI
 

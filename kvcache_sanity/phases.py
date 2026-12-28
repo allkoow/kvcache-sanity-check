@@ -238,6 +238,35 @@ class ReferencePhase(Phase):
             self._store(state, record)
 
 
+def reference_result(record: ReferenceRecord) -> TestResult:
+    """Report reference readiness without issuing a replay or a judge request."""
+
+    case = record.case
+    status = record.status
+    passed = status == ResultStatus.PASS
+    evaluation = EvaluationResult(
+        passed=passed, score=float(passed), reasoning="complete reference" if passed else record.error or status.value
+    )
+
+    if passed and case.evaluation == "exact":
+        evaluation = match_key_facts(record.answer, case.key_facts)
+
+        if not evaluation.passed:
+            status = ResultStatus.REFERENCE_MISSING_FACTS
+
+    return TestResult(
+        scenario_id=case.scenario_id,
+        iteration=1,
+        question=case.question,
+        target_answer="",
+        reference_answer=record.answer,
+        evaluation=evaluation,
+        status=status,
+        error=record.error,
+        phase="reference",
+    )
+
+
 class ReplayPhase(Phase):
     """Send the conversation of one case or of every case under its reference prefix, without judging the answers.
 

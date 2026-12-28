@@ -5,7 +5,9 @@ import re
 import tempfile
 from pathlib import Path
 
-from kvcache_sanity.models import ReferenceSet, ReplayRun
+from kvcache_sanity.cases import messages_sha256
+from kvcache_sanity.evaluator import missing_key_facts
+from kvcache_sanity.models import ReferenceSet, ReplayRun, ResultStatus
 
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
@@ -36,6 +38,49 @@ def write_atomic(path: Path, text: str) -> None:
         raise
 
 
+def load_reference_set(path: Path, model: str) -> ReferenceSet:
+    """Read a saved run and reject unusable references before sending any requests."""
+
+    saved = ReferenceSet.model_validate_json(path.read_bytes())
+
+    if saved.schema_version != 1:
+        raise ValueError(f"unsupported reference schema version {saved.schema_version}")
+    if saved.model != model:
+        raise ValueError(f"saved model {saved.model!r} differs from --model {model!r}")
+    if not saved.records:
+        raise ValueError("the reference set is empty")
+
+    seen: set[str] = set()
+
+    for record in saved.records:
+        case = record.case
+
+        if case.case_id in seen:
+            raise ValueError(f"duplicate reference for {case.case_id!r}")
+        seen.add(case.case_id)
+
+        if messages_sha256(case.messages) != case.messages_sha256:
+            raise ValueError(f"messages changed for {case.case_id!r}")
+        if not case.messages or case.messages[0].get("role") != "system" or any(
+            not isinstance(message.get("content"), str) or not message.get("role") for message in case.messages
+        ):
+            raise ValueError(f"invalid conversation for {case.case_id!r}")
+        if record.status != ResultStatus.PASS or not record.attempts or not record.answer.strip() or record.error:
+            raise ValueError(f"no complete reference for {case.case_id!r}")
+
+        accepted = record.attempts[-1]
+
+        if (
+            not accepted.complete or accepted.error or accepted.finish_reason != "stop"
+            or not record.prefix.strip() or accepted.prefix != record.prefix or accepted.answer != record.answer
+        ):
+            raise ValueError(f"reference differs from the accepted attempt for {case.case_id!r}")
+        if case.evaluation == "exact" and (not case.key_facts or missing_key_facts(record.answer, case.key_facts)):
+            raise ValueError(f"reference misses key facts for {case.case_id!r}")
+
+    return saved
+
+
 class StateDir:
     """Where a run saves its phase artifacts and keeps its checkpoint control files."""
 
@@ -62,7 +107,7 @@ class StateDir:
 
     @property
     def metrics_endpoints_path(self) -> Path:
-        """Worker alias to Prometheus /metrics URL, written by the orchestrating test."""
+        """Prometheus URLs by worker alias, with optional `*` for unpinned steps."""
 
         return self.control_dir / "metrics_endpoints.json"
 

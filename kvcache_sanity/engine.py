@@ -36,16 +36,18 @@ class Checkpoint:
 Step = Phase | Checkpoint
 
 
-def parse_plan(plan: str, context: PhaseContext, iterations: int, case_ids: list[str]) -> list[Step]:
+def parse_plan(
+    plan: str, context: PhaseContext, iterations: int, case_ids: list[str], has_reference_set: bool = False
+) -> list[Step]:
     """Steps before the evaluate phase, e.g. "wait,reference:control@W1,wait,replay:control@W4".
 
     reference generates references, replay sends cases under them, wait pauses at a checkpoint. Without
     :<case_id> a step covers every case; with @<alias> its requests are pinned to the worker the routing file
-    maps the alias to. A plan without a reference step starts with an implicit one, named "reference", for
-    every case. Steps are named reference-N, replay-N and wait-N in plan order.
+    maps the alias to. Replay plans start with an implicit reference unless given a saved reference set
+    or an explicit reference step. A reference-only plan prepares the inputs for a later replay.
 
     Raises:
-        ValueError: an unknown step or case id, or a plan without a replay.
+        ValueError: An invalid step, an empty workload or a request to replace imported references.
     """
 
     steps: list[Step] = []
@@ -76,10 +78,13 @@ def parse_plan(plan: str, context: PhaseContext, iterations: int, case_ids: list
         else:
             steps.append(ReplayPhase(context, name, iterations, case_id, alias))
 
-    if not counts["replay"]:
-        raise ValueError("the plan needs at least one replay")
+    if not counts["replay"] and not counts["reference"]:
+        raise ValueError("the plan needs at least one reference or replay")
 
-    if not counts["reference"]:
+    if has_reference_set and counts["reference"]:
+        raise ValueError("--reference-set cannot be combined with reference steps")
+
+    if not counts["reference"] and not has_reference_set:
         steps.insert(0, ReferencePhase(context))
 
     return steps
@@ -137,7 +142,7 @@ def wait_for_checkpoint(checkpoint: Checkpoint, state_dir: StateDir, timeout: fl
 def _start_metrics(step: Phase, state_dir: StateDir | None) -> StepMetrics | None:
     """Scrape the worker a step is pinned to before it runs; None for an unpinned step."""
 
-    if state_dir is None or not isinstance(step, (ReferencePhase, ReplayPhase)) or not step.worker_alias:
+    if state_dir is None or not isinstance(step, (ReferencePhase, ReplayPhase)):
         return None
 
     return start_step_metrics(step.context.metrics_endpoints_path, step.worker_alias)
@@ -153,8 +158,8 @@ def run_phases(
 
     Ctrl+C, SIGTERM, an aborted checkpoint or one that timed out stops the run; of the remaining
     phases only those with runs_after_interrupt still run, on what the earlier phases finished.
-    With state_dir the artifacts are saved after every phase, interrupted ones included, and a phase pinned to
-    a worker alias with a metrics endpoint gets the counter growth of that worker in metrics/<name>.
+    With state_dir the artifacts are saved after every phase, interrupted ones included. Configured
+    metrics endpoints contribute their counter growth to metrics/<name>.
     Checkpoints need state_dir: their control files live in it.
     """
 
