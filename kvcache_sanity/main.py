@@ -396,6 +396,15 @@ def _load_cases(
          "Counter deltas are written to DIR/metrics/<step>/server_metrics_export.json.",
 )
 @click.option(
+    "--metrics-endpoint",
+    "metrics_endpoints",
+    multiple=True,
+    metavar="URL",
+    help="Prometheus /metrics URL to scrape around every unpinned reference and replay step; repeat for "
+         "several, e.g. the vLLM worker and the LMCache MP server. Takes precedence over the '*' entry of "
+         "metrics_endpoints.json. Needs --state-dir, where the counter deltas are written.",
+)
+@click.option(
     "--reference-set",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     metavar="FILE",
@@ -435,7 +444,8 @@ def cli(
     judge_url, judge_model, judge_api_key,
     temperature, judge_temperature, judge_max_tokens, judge_retries, judge_structured, request_timeout,
     reference_retries, iterations, threshold, scenarios_name, scenarios_file, corpus_dir,
-    max_tokens, judge_prompt, log_file, accuracy_csv, state_dir, reference_set, plan, checkpoint_timeout, verbose,
+    max_tokens, judge_prompt, log_file, accuracy_csv, state_dir, metrics_endpoints, reference_set, plan,
+    checkpoint_timeout, verbose,
 ):
     """Sanity-check LLM output correctness when using offloaded KV cache.
 
@@ -447,6 +457,8 @@ def cli(
     """
     if scenarios_name and scenarios_file:
         raise click.UsageError("--scenarios and --scenarios-file are mutually exclusive.")
+    if metrics_endpoints and not state_dir:
+        raise click.UsageError("--metrics-endpoint needs --state-dir: the counter deltas are written there.")
 
     if scenarios_name:
         try:
@@ -518,6 +530,7 @@ def cli(
         reference_retries=reference_retries,
         routing_path=run_state_dir.routing_path if run_state_dir else None,
         metrics_endpoints_path=run_state_dir.metrics_endpoints_path if run_state_dir else None,
+        metrics_endpoints=metrics_endpoints,
     )
 
     try:

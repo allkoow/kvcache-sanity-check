@@ -49,6 +49,8 @@ class PhaseContext:
 
     routing_path is the routing file that maps the worker aliases of plan steps to Dynamo instance ids,
     metrics_endpoints_path the one that maps them to the Prometheus /metrics URL of the worker.
+    metrics_endpoints are the /metrics URLs of unpinned steps given on the command line; they take
+    precedence over the `*` entry of that file.
     """
 
     target_client: OpenAI
@@ -58,6 +60,7 @@ class PhaseContext:
     reference_retries: int
     routing_path: Path | None = None
     metrics_endpoints_path: Path | None = None
+    metrics_endpoints: tuple[str, ...] = ()
 
 
 @dataclass

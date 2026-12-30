@@ -122,6 +122,14 @@ worker. For example, collect both vLLM and LMCache MP counters on the local node
 {"*": ["http://localhost:9090/metrics", "http://localhost:18080/metrics"]}
 ```
 
+When the URLs of unpinned steps are known before the run, pass them on the command line instead of the `*`
+entry. `--metrics-endpoint` can be repeated and needs `--state-dir`:
+
+```bash
+kvcache-check ... --state-dir state \
+  --metrics-endpoint http://localhost:9090/metrics --metrics-endpoint http://localhost:18080/metrics
+```
+
 The file is read when each reference or replay step starts. Each endpoint is scraped once before the step
 and then every 2 s for up to 60 s. The step settles when `lmcache:*` and `lmcache_mp_*` counters have
 stayed unchanged for 12 s. The check ignores only `lmcache_mp_l1_eviction_loop_ticks`, which advances

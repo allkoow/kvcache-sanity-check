@@ -145,7 +145,9 @@ def _start_metrics(step: Phase, state_dir: StateDir | None) -> StepMetrics | Non
     if state_dir is None or not isinstance(step, (ReferencePhase, ReplayPhase)):
         return None
 
-    return start_step_metrics(step.context.metrics_endpoints_path, step.worker_alias)
+    return start_step_metrics(
+        step.context.metrics_endpoints_path, step.worker_alias, step.context.metrics_endpoints
+    )
 
 
 def run_phases(

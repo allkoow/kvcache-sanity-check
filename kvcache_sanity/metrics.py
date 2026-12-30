@@ -183,8 +183,16 @@ class StepMetrics:
             console.print(f"  metrics written to {escape(str(path))}")
 
 
-def start_step_metrics(endpoints_path: Path | None, alias: str | None) -> StepMetrics | None:
-    """Take a baseline for the step when its endpoints are configured."""
+def start_step_metrics(
+    endpoints_path: Path | None, alias: str | None, unpinned_urls: tuple[str, ...] = ()
+) -> StepMetrics | None:
+    """Take a baseline for the step when its endpoints are configured.
+
+    An unpinned step scrapes `unpinned_urls` when given, without reading the endpoints file.
+    """
+
+    if alias is None and unpinned_urls:
+        return StepMetrics(None, list(dict.fromkeys(unpinned_urls)))
 
     try:
         urls = read_endpoints(endpoints_path, alias)

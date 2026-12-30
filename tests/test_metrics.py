@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
-from kvcache_sanity import metrics
+from click.testing import CliRunner
+
+from kvcache_sanity import main, metrics
 from kvcache_sanity.cases import messages_sha256
 from kvcache_sanity.engine import run_phases
 from kvcache_sanity.models import Case
@@ -148,6 +151,31 @@ def test_unpinned_step_waits_for_mp_and_exports_both_endpoints(tmp_path, monkeyp
     assert export["metrics"]["lmcache_mp_num_chunks_loaded"]["series"] == [
         {"endpoint_url": mp_url, "labels": {}, "stats": {"total": 2.0}}
     ]
+
+
+def test_unpinned_step_scrapes_the_command_line_endpoints_instead_of_the_file(tmp_path, monkeypatch):
+    state_dir = StateDir(tmp_path)
+    state_dir.control_dir.mkdir()
+    state_dir.metrics_endpoints_path.write_text(json.dumps({"*": "http://other:9090/metrics"}))
+    scraped: list[str] = []
+    monkeypatch.setattr(metrics, "fetch", lambda url: scraped.append(url) or BEFORE)
+    monkeypatch.setattr(metrics, "SETTLE_SECONDS", 0.0)
+    context = replace(_context(state_dir), metrics_endpoints=(URL, URL))
+
+    run_phases([ReferencePhase(context)], RunState(cases=[CASE]), state_dir)
+
+    export = json.loads(state_dir.metrics_export_path("reference").read_text())
+    assert export["summary"]["endpoints_configured"] == [URL]
+    assert set(scraped) == {URL}
+
+
+def test_metrics_endpoint_needs_a_state_dir():
+    result = CliRunner().invoke(
+        main.cli, ["--target-url", "http://server", "--model", "model", "--metrics-endpoint", URL]
+    )
+
+    assert result.exit_code == 2
+    assert "--metrics-endpoint needs --state-dir" in result.output
 
 
 def test_missing_mp_baseline_cannot_turn_cumulative_counts_into_hits(tmp_path, monkeypatch):

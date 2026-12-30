@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format follows
   step to `<state-dir>/metrics/<step-name>/server_metrics_export.json`, in the aiperf 0.8 layout. The after
   scrape waits until the `lmcache:*` counters have stayed unchanged for 12 s (at most 60 s); scrape errors
   are recorded in the file and never fail the step. Without an endpoint for the alias nothing is scraped.
+- `--metrics-endpoint URL` (repeatable, needs `--state-dir`) gives the `/metrics` URLs of unpinned steps on the
+  command line, so a run with fixed endpoints needs no `metrics_endpoints.json`. It takes precedence over the
+  file's `*` entry.
 - Dependency on `prometheus-client`.
 
 ## [0.2.0] - 2026-11-19
